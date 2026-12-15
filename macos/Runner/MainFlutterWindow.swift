@@ -40,6 +40,81 @@ class MainFlutterWindow: NSWindow {
     titlebarSeparatorStyle = .none
   }
 
+  // MARK: - Title-bar clicks
+
+  /// The view that received a mouse-down rerouted by `sendEvent`; its drags
+  /// and mouse-up go to the same view, as AppKit's own tracking would do.
+  private var reroutedMouseTarget: NSView?
+
+  /// On macOS 15 and earlier the (empty) unified toolbar and the title bar
+  /// claim clicks in the top strip, so Flutter's title-bar buttons, which are
+  /// drawn underneath, never see them. Newer macOS already sends these clicks
+  /// to the content view. Mouse buttons that AppKit would deliver to the title
+  /// bar or toolbar (but not to the traffic lights) go to the Flutter view
+  /// instead; Flutter's title bar then handles buttons, dragging and zooming.
+  override func sendEvent(_ event: NSEvent) {
+    switch event.type {
+    case .leftMouseDown, .rightMouseDown, .otherMouseDown:
+      if let target = rerouteTarget(at: event.locationInWindow) {
+        // Like native toolbar items, title-bar buttons act on the first
+        // click in an inactive window; activate it as AppKit would.
+        if !isKeyWindow {
+          NSApp.activate(ignoringOtherApps: true)
+          makeKeyAndOrderFront(nil)
+        }
+        reroutedMouseTarget = target
+        deliver(event, to: target)
+        return
+      }
+    case .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
+      if let target = reroutedMouseTarget {
+        deliver(event, to: target)
+        return
+      }
+    case .leftMouseUp, .rightMouseUp, .otherMouseUp:
+      if let target = reroutedMouseTarget {
+        reroutedMouseTarget = nil
+        deliver(event, to: target)
+        return
+      }
+    default:
+      break
+    }
+    super.sendEvent(event)
+  }
+
+  /// The content-view target for a click AppKit would route to the title bar
+  /// or toolbar, or nil to leave the click to AppKit: when the content view
+  /// already gets it, or when it hits a control such as the traffic lights.
+  func rerouteTarget(at locationInWindow: NSPoint) -> NSView? {
+    guard let content = contentView, let frameView = content.superview else { return nil }
+    guard let hit = frameView.hitTest(frameView.convert(locationInWindow, from: nil)) else { return nil }
+    if hit === content || hit.isDescendant(of: content) { return nil }
+    var view: NSView? = hit
+    while let current = view {
+      if current is NSControl { return nil }
+      view = current.superview
+    }
+    let point = content.convert(locationInWindow, from: nil)
+    guard content.bounds.contains(point) else { return nil }
+    return content.hitTest(point)
+  }
+
+  private func deliver(_ event: NSEvent, to target: NSView) {
+    switch event.type {
+    case .leftMouseDown: target.mouseDown(with: event)
+    case .leftMouseDragged: target.mouseDragged(with: event)
+    case .leftMouseUp: target.mouseUp(with: event)
+    case .rightMouseDown: target.rightMouseDown(with: event)
+    case .rightMouseDragged: target.rightMouseDragged(with: event)
+    case .rightMouseUp: target.rightMouseUp(with: event)
+    case .otherMouseDown: target.otherMouseDown(with: event)
+    case .otherMouseDragged: target.otherMouseDragged(with: event)
+    case .otherMouseUp: target.otherMouseUp(with: event)
+    default: break
+    }
+  }
+
   /// Restores the saved size and position, or opens 1280x820 centred.
   private func configureFrame() {
     contentMinSize = NSSize(width: 480, height: 360)
@@ -159,11 +234,15 @@ final class WindowChannel {
       let inWindow = NSPoint(x: x, y: content.frame.height - y)
       switch call.method {
       case "debugHitTest":
-        // The same hit-test AppKit uses to route a real click: from the
-        // window's frame view, which also holds the title bar and toolbar.
-        guard let frameView = content.superview else { return "none" }
-        let hit = frameView.hitTest(frameView.convert(inWindow, from: nil))
-        return hit.map { String(describing: type(of: $0)) } ?? "none"
+        // Where a real click at this point is delivered: AppKit's own
+        // hit-test from the window's frame view (which also holds the title
+        // bar and toolbar), after MainFlutterWindow's title-bar rerouting.
+        // `raw` is AppKit's answer alone, for diagnostics.
+        guard let frameView = content.superview else { return ["raw": "none", "delivered": "none"] }
+        let raw = frameView.hitTest(frameView.convert(inWindow, from: nil))
+        let delivered = (window as? MainFlutterWindow)?.rerouteTarget(at: inWindow) ?? raw
+        func name(_ view: NSView?) -> String { view.map { String(describing: type(of: $0)) } ?? "none" }
+        return ["raw": name(raw), "delivered": name(delivered)]
       case "debugClick":
         // A real NSEvent delivered through NSWindow.sendEvent, i.e. through
         // AppKit's hit-testing and the title bar, as a user click would be.

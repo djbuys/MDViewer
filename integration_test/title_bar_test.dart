@@ -23,10 +23,28 @@ import 'package:shared_preferences/shared_preferences.dart';
 /// `debugClick` delivers a mouse-down/up pair through `NSWindow.sendEvent`.
 const _window = MethodChannel('mdviewer/window');
 
-Future<String?> _hitTest(Offset point) => _window.invokeMethod<String>(
-  'debugHitTest',
-  {'x': point.dx, 'y': point.dy},
-);
+/// The view a real click at [point] is delivered to (after the window's
+/// title-bar rerouting), printing AppKit's raw hit-test alongside it.
+Future<String> _hitTest(Offset point, String label) async {
+  final result = await _window.invokeMapMethod<String, String>('debugHitTest', {
+    'x': point.dx,
+    'y': point.dy,
+  });
+  // ignore: avoid_print
+  print(
+    'Click at $label $point: AppKit hit ${result!['raw']}, '
+    'delivered to ${result['delivered']}',
+  );
+  return result['delivered']!;
+}
+
+const _titleBarViews = [
+  'NSThemeFrame',
+  'NSToolbarView',
+  'NSTitlebarView',
+  'NSTitlebarContainerView',
+  'none',
+];
 
 /// Clicks at [point], then pumps until [until] holds (up to ~10 s, since a
 /// busy machine can delay frames) or, without [until], for 500 ms.
@@ -121,21 +139,26 @@ Future<void> _run(WidgetTester tester) async {
   // to the title bar or toolbar.
   final theme = tester.getCenter(find.byKey(const Key('action-theme')));
   expect(theme.dy, lessThan(macTitleBarHeight));
-  final hit = await _hitTest(theme);
-  // ignore: avoid_print
-  print('AppKit hit view at the theme button $theme: $hit');
   expect(
-    hit,
-    isNot(
-      anyOf(
-        'NSThemeFrame',
-        'NSToolbarView',
-        'NSTitlebarView',
-        'NSTitlebarContainerView',
-        'none',
-      ),
-    ),
+    await _hitTest(theme, 'the theme button'),
+    isNot(anyOf(_titleBarViews)),
   );
+  // The whole bar right of the traffic lights, not only one button: the
+  // title, the empty middle (Flutter starts window drags there) and the
+  // right edge.
+  final barWidth = tester.getSize(find.byType(MdTitleBar)).width;
+  final y = macTitleBarHeight / 2;
+  for (final (label, x) in [
+    ('the title', macTrafficLightInset + 8),
+    ('the middle', barWidth / 2),
+    ('the right edge', barWidth - 12),
+  ]) {
+    expect(
+      await _hitTest(Offset(x, y), label),
+      isNot(anyOf(_titleBarViews)),
+      reason: 'a click on $label reaches Flutter',
+    );
+  }
 
   final before = services.settings.themeMode;
   AppThemeMode next(AppThemeMode mode) =>
